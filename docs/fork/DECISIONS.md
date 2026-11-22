@@ -313,3 +313,16 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 - 重審條件：上游自行修 #164 時改採上游版本，並移除本 fork 對 `install.ts` 與五個測試夾具的改寫。
 
 水位推到 PR #207、issue #188、`reviewed_date` 2026-11-10；`reviewed_through` 維持 `975fb3bcb98f1777781fb4c738902d36e32c8c46`（commit 軸沒有新東西）。水位代表「已審查」，不代表 #163、#165 已採用。
+
+## 2026-11-22：Claude adapter 加 `--disallowedTools`，用旗標關掉寫檔與 shell 工具
+
+**問題**（prompt audit 批次 4）：`next/src/lib/templates/shared.ts:17` 用文字禁止 Write／Edit／Bash 等工具，但 Claude 以 `--permission-mode bypassPermissions` 啟動、工具全開；`argv.ts:220-225` 的註解自己承認 Claude 會照樣用 `Write` 落盤（所以才有 `rescueHtmlFromToolUse`）。使用者貼的內容直接進 prompt，等於讓不受信內容驅動本機寫檔與執行命令。
+
+**決定**：`next/src/lib/agents/argv.ts` 與 `cli/src/agents-invoke.ts` 的 `claude` 分支加 `--disallowedTools "Write,Edit,MultiEdit,NotebookEdit,Bash,PowerShell"`。上游檔，fork 產品修正。`shared.ts:17` 的文字保留：其他 10 種 agent 仍靠它，`rescueHtmlFromToolUse` 繼續當後備。
+
+**實測**（Claude Code 2.1.327，Windows 11，暫存空目錄，`--model haiku`，stdin 給 prompt，其餘 argv 同 adapter）：
+- `claude -p --help` 列出 `--disallowedTools, --disallowed-tools <tools...>`，接受逗號分隔清單。
+- 稽核原提議的清單（不含 PowerShell）：Write、Bash 被擋，但模型改用 PowerShell 工具寫出檔案。所以清單加上 `PowerShell`（Windows 上的 shell 工具）。
+- 加上 PowerShell 後：Write、Bash、PowerShell 都不可用，改派 Agent 子 agent 也沒有寫檔工具，目錄內沒有產生檔案。
+
+**已知極限**：只擋內建寫檔與 shell 工具；使用者自己設定的 MCP 工具不在清單內。`fallbackBins` 的 `openclaude` 共用同一組 argv，本次沒有實測它是否接受這個旗標。**重審條件**：上游修這個問題時改採上游版本；`openclaude` 回報不認得旗標時改成只對 `claude` 本體加。適合回貢上游（安全問題），需維護者在當次對話同意。

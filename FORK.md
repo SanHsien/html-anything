@@ -29,7 +29,7 @@
 | `docs/fork/` | Windows 開發、上游審查、決策 |
 | `scripts/guard.ts` | 以上游為準。不要新增根目錄 `src/`、`app/`、`tests/ui` |
 
-產品 `next/`、`e2e/`、`cli/`、`next/src/lib/templates/skills/` 以上游為準。
+產品 `next/`、`e2e/`、`cli/`、`next/src/lib/templates/skills/` 以上游為準，除了已記錄的 fork 修正：`next/src/lib/agents/argv.ts` 與 `cli/src/agents-invoke.ts` 的 Claude 分支加 `--disallowedTools`（2026-11-22，見 `docs/fork/DECISIONS.md`）。
 
 ## 分支與 remote
 

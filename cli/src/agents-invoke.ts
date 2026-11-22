@@ -88,6 +88,11 @@ function buildArgv(agent: string, opts: AgentArgvOpts = {}): string[] {
         "--include-partial-messages",
         "--permission-mode",
         "bypassPermissions",
+        // The prompt asks for HTML on stdout; deny file and shell tools so the
+        // model cannot write files or run commands from user-supplied content.
+        // PowerShell is the shell tool on Windows hosts.
+        "--disallowedTools",
+        "Write,Edit,MultiEdit,NotebookEdit,Bash,PowerShell",
         ...(model ? ["--model", model] : []),
       ];
     case "openclaw":
