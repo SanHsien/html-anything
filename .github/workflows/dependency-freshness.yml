@@ -6,6 +6,7 @@ on:
     paths:
       - requirements-dev.txt
       - tools/check_dependency_freshness.py
+      - tools/dependency-freshness.json
       - .github/dependabot.yml
       - .github/workflows/dependency-freshness.yml
   schedule:
@@ -43,6 +44,7 @@ jobs:
 
       - name: Check declared dependency ranges
         id: deps
+        continue-on-error: true
         run: >-
           python tools/check_dependency_freshness.py
           --github-output
@@ -75,7 +77,7 @@ jobs:
           cat dependency-freshness-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Mark maintenance as required
-        if: steps.tracker.outputs.needs_attention == 'true'
+        if: steps.deps.outcome == 'failure' || steps.tracker.outputs.needs_attention == 'true'
         run: |
           echo "::error::Dependency maintenance is required. See the workflow summary and Dependabot pull requests."
           exit 1

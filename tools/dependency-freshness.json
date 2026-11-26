@@ -1,0 +1,4 @@
+{
+  "pypi": ["requirements-dev.txt"],
+  "github_actions": false
+}

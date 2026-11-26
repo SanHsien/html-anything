@@ -41,16 +41,19 @@ def test_a_held_floor_is_reported_but_does_not_ask_for_work(
         "pytest>=8.3.0  # freshness-hold: pytest 9 needs newer Python\n",
         "requirements-dev.txt",
     )
-    rows = checker.collect_status(packages)
+    rows = checker.collect_status(packages, checker.fetch_pypi_version)
     assert rows[0]["outdated"] is True
     assert rows[0]["hold"]
-    report = checker.render_markdown(rows)
+    report = checker.render_markdown({"pypi": rows})
     assert "HELD:" in report
     assert "REVIEW UPDATE" not in report
 
 
 def test_requirements_dev_declares_the_gate_tools() -> None:
-    packages = checker.load_direct_dependencies()
+    manifests, actions = checker.load_config(checker.REPO_ROOT)
+    assert set(manifests) == {"pypi"}
+    assert actions is False
+    packages = checker.load_pypi(checker.REPO_ROOT, manifests["pypi"])
     names = {package["name"] for package in packages}
     assert names == {"pytest", "ruff", "markdown-it-py"}
     by_name = {package["name"]: package for package in packages}

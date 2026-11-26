@@ -1,4 +1,34 @@
-"""Compare the declared requirement ranges against the latest PyPI releases.
+"""Compare declared dependency floors against their current upstream releases.
+
+Dependabot follows the *lock*: it proposes the next version one pull request at a time.
+It never answers "how far behind is what we *declare*, across every declaration in the
+repository?". This reads the declarations this repository owns, asks the package registry
+(and, for pinned GitHub Actions, the Releases API) for the current release, and writes a
+Markdown report. Nothing here inspects an installed environment or edits a file: a newer
+release is a prompt to read the changelog and run the gate, not a merge.
+
+Set the manifest paths in ``tools/dependency-freshness.json`` using the keys
+``pypi``, ``npm``, ``cargo`` and ``go``. The optional ``github_actions`` flag
+defaults to true and includes ``uses:`` pins in ``.github/workflows``.
+
+The comparison is made at the precision the declaration commits to:
+
+* ``>=10`` or ``v7.0.1`` compare on exactly the segments written (major, or all three);
+* a caret range (``^5.6.1``, Cargo's bare ``"1.10"``) commits to the compatible series, so
+  it compares on the major segment, major.minor while the major is ``0``, and all three
+  for ``0.0.z``;
+* a tilde range (``~5.8.3``) compares on major.minor;
+* Go requirements compare on major.minor.
+
+A declaration with no numeric floor (``*``, ``latest``, a branch such as ``@stable``, a
+path or workspace reference) has nothing to compare and is listed as ``NO FLOOR``.
+
+Two honest exits for a red line, neither of which is "raise the floor to go green":
+
+* ``# freshness-hold: <reason>`` on the declaring line (Actions, requirements files,
+  TOML manifests, ``go.mod`` with ``//``): a standing policy, never expires.
+* ``.github/dependency-deferrals.json`` with ``deferredLatest`` and ``reason``: reviewed
+  but not this month. It expires by itself once the registry passes that release.
 
     python tools/check_dependency_freshness.py --output report.md --github-output
 """
@@ -6,35 +36,67 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
+import sys
+import time
+import tomllib
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-USER_AGENT = "html-anything-dependency-freshness"
-REQUIREMENT_FILES = ("requirements-dev.txt",)
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1] if SCRIPT_DIR.name == "canonical" else SCRIPT_DIR.parent
+USER_AGENT = "fleet-dependency-freshness"
+ECOSYSTEMS = ("pypi", "npm", "cargo", "go")
+
+HOLD_MARKER = "freshness-hold:"
+DEFERRALS_PATH = REPO_ROOT / ".github" / "dependency-deferrals.json"
 
 _REQUIREMENT_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$")
 _MINIMUM_RE = re.compile(r"(>=|>|==|~=)\s*([0-9][0-9A-Za-z.!+_-]*)")
 _RELEASE_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*")
-HOLD_MARKER = "freshness-hold:"
+_RANGE_RE = re.compile(r"^(\^|~|>=|>|=)?\s*v?([0-9]+(?:\.[0-9]+)*)")
+# `owner/repo`, optionally followed by a sub-path: `github/codeql-action/init` is one
+# action published from a directory of `github/codeql-action`.
+_USES_RE = re.compile(
+    r"^\s*(?:-\s*)?uses:\s*([\w.\-]+/[\w.\-]+(?:/[\w.\-]+)*)@([0-9a-fA-F]{40}|\S+)"
+    r"(?:[ \t]*#[ \t]*(.*))?[ \t]*$",
+    re.MULTILINE,
+)
+_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_HOLD_NAME_RE = re.compile(r"^\s*(?:require\s+)?[\"']?([A-Za-z0-9_.@/\-]+)")
+LOCAL_SPECS = ("workspace:", "file:", "link:", "portal:")
+_PSEUDO_VERSION_RE = re.compile(r"-\d{14}-")
+
+_CRATES_MIN_INTERVAL = 1.05  # crates.io asks crawlers for at most one request a second
+_last_crates_request = 0.0
 
 
 class DependencyCheckError(RuntimeError):
-    """Raised when a requirements file cannot be read."""
+    """Raised when a declaration file cannot be read."""
+
+
+# --------------------------------------------------------------------------- versions
 
 
 def release_key(version: str) -> tuple[int, ...] | None:
-    match = _RELEASE_RE.match(version.strip())
+    """The numeric release segment of a version, or None when it has none.
+
+    Pre-release and local suffixes are dropped, so 7.0.0rc1 and 7.0.0 rank the same.
+    That is precise enough to answer "has the declared floor aged?".
+    """
+    match = _RELEASE_RE.match(version.strip().lstrip("vV"))
     if not match:
         return None
     return tuple(int(part) for part in match.group(0).split("."))
 
 
 def is_newer_version(latest: str, declared: str) -> bool:
+    """Is `latest` newer than `declared`, at the precision `declared` states?"""
     latest_key = release_key(latest)
     declared_key = release_key(declared)
     if latest_key is None or declared_key is None:
@@ -44,100 +106,524 @@ def is_newer_version(latest: str, declared: str) -> bool:
     return padded[:depth] > declared_key
 
 
+def has_passed_release(latest: str, reviewed: str) -> bool:
+    """Is `latest` strictly after `reviewed`, comparing every segment either one writes?
+
+    Unlike ``is_newer_version`` this does not truncate to `reviewed`'s precision: a deferral
+    recorded as ``1.13`` expires at ``1.13.4``, as the module docstring promises.
+    """
+    latest_key, reviewed_key = release_key(latest), release_key(reviewed)
+    if latest_key is None or reviewed_key is None:
+        return False
+    width = max(len(latest_key), len(reviewed_key))
+    return latest_key + (0,) * (width - len(latest_key)) > reviewed_key + (0,) * (
+        width - len(reviewed_key)
+    )
+
+
+def range_floor(spec: str, bare_is_caret: bool) -> str:
+    """The floor a npm or Cargo version range commits to, truncated to its precision.
+
+    Returns "" when the range names no version to compare (`*`, `latest`, `workspace:*`,
+    a path, a git URL, an alias).
+    """
+    text = spec.strip()
+    if not text or text[0] in "*<" or text.lower() in {"latest", "next", "x"}:
+        return ""
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", text):  # workspace: file: git+ https: npm: ...
+        return ""
+    match = _RANGE_RE.match(text)
+    if not match:
+        return ""
+    op, number = match.group(1), match.group(2)
+    parts = number.split(".")
+    caret = op == "^" or (op is None and bare_is_caret)
+    if caret:
+        if parts[0] != "0":
+            depth = 1
+        elif len(parts) >= 3 and parts[1] == "0":
+            depth = 3  # ^0.0.z allows only that patch
+        else:
+            depth = min(2, len(parts))
+    elif op == "~":
+        depth = min(2, len(parts))
+    else:
+        depth = len(parts)
+    return ".".join(parts[:depth])
+
+
+# ------------------------------------------------------------------- shared plumbing
+
+
+def scan_holds(text: str) -> dict[str, str]:
+    """`{package name: reason}` for every line carrying a `freshness-hold:` comment."""
+    holds: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        if HOLD_MARKER not in raw_line:
+            continue
+        head, _, reason = raw_line.partition(HOLD_MARKER)
+        head = head.rstrip().rstrip("#").rstrip().removesuffix("//").rstrip()
+        match = _HOLD_NAME_RE.match(head)
+        if match and reason.strip():
+            holds[match.group(1).lower()] = reason.strip()
+    return holds
+
+
+def _package(
+    name: str, minimum: str, requirement: str, source: str, kind: str, hold: str = ""
+) -> dict[str, str]:
+    return {
+        "name": name,
+        "minimum": minimum,
+        "requirement": requirement,
+        "source": source,
+        "hold": hold,
+        "kind": kind,
+    }
+
+
+def _merge(packages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """One row per distinct declaration; the same one in two files lists both sources."""
+    merged: dict[tuple[str, str], dict[str, str]] = {}
+    for package in packages:
+        key = (package["name"].lower(), package["requirement"])
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = dict(package)
+        elif package["source"] not in existing["source"].split(", "):
+            existing["source"] += f", {package['source']}"
+    return sorted(merged.values(), key=lambda p: (p["name"].lower(), p["requirement"]))
+
+
+def _load_toml(path: Path) -> dict[str, object]:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DependencyCheckError(f"cannot read {path.name}: {exc}") from exc
+
+
+def load_config(root: Path) -> tuple[dict[str, list[Path]], bool]:
+    path = root / "tools" / "dependency-freshness.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DependencyCheckError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(data, dict) or set(data) - {*ECOSYSTEMS, "github_actions"}:
+        raise DependencyCheckError(f"invalid dependency freshness config: {path}")
+    actions = data.get("github_actions", True)
+    if type(actions) is not bool:
+        raise DependencyCheckError("github_actions must be a boolean")
+
+    manifests: dict[str, list[Path]] = {}
+    for kind in ECOSYSTEMS:
+        names = data.get(kind, [])
+        if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
+            raise DependencyCheckError(f"{kind} manifests must be a list of paths")
+        if names:
+            manifests[kind] = []
+        for name in dict.fromkeys(names):
+            relative = Path(name)
+            manifest = (root / relative).resolve()
+            if relative.anchor or not manifest.is_relative_to(root):
+                raise DependencyCheckError(f"{kind} manifest is outside the repository: {name}")
+            if not manifest.is_file():
+                raise DependencyCheckError(f"missing {kind} manifest: {name}")
+            manifests[kind].append(manifest)
+    return manifests, actions
+
+
+# ------------------------------------------------------------------------------ pypi
+
+
+def parse_requirement(raw: str, source: str, hold: str = "") -> dict[str, str] | None:
+    """One PEP 508 line -> a package row, or None for a blank/option line."""
+    line = raw.split("#", 1)[0].strip()
+    if not line or line.startswith("-"):
+        return None
+    head = line.split(";", 1)[0].strip()
+    match = _REQUIREMENT_RE.match(head)
+    if not match:
+        return None
+    name, specifiers = match.groups()
+    minimum = _MINIMUM_RE.search(specifiers)
+    return _package(name, minimum.group(2) if minimum else "", line, source, "pypi", hold)
+
+
 def parse_requirements(text: str, source: str) -> list[dict[str, str]]:
-    packages: list[dict[str, str]] = []
+    packages = []
     for raw_line in text.splitlines():
         comment = raw_line.split("#", 1)[1].strip() if "#" in raw_line else ""
-        line = raw_line.split("#", 1)[0].strip()
-        if not line or line.startswith("-"):
-            continue
-        hold = (
-            comment[len(HOLD_MARKER) :].strip()
-            if comment.startswith(HOLD_MARKER)
-            else ""
-        )
-        head = line.split(";", 1)[0].strip()
-        match = _REQUIREMENT_RE.match(head)
-        if not match:
-            continue
-        name, specifiers = match.groups()
-        minimum = _MINIMUM_RE.search(specifiers)
-        packages.append(
-            {
-                "name": name,
-                "minimum": minimum.group(2) if minimum else "",
-                "requirement": line,
-                "source": source,
-                "hold": hold,
-            }
-        )
-    return packages
-
-
-def load_direct_dependencies(root: Path = REPO_ROOT) -> list[dict[str, str]]:
-    packages: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for name in REQUIREMENT_FILES:
-        path = root / name
-        if not path.is_file():
-            raise DependencyCheckError(f"missing requirements file: {name}")
-        for package in parse_requirements(path.read_text(encoding="utf-8"), name):
-            key = package["name"].lower().replace("_", "-")
-            if key in seen:
-                continue
-            seen.add(key)
+        hold = comment[len(HOLD_MARKER) :].strip() if comment.startswith(HOLD_MARKER) else ""
+        package = parse_requirement(raw_line, source, hold)
+        if package:
             packages.append(package)
     return packages
 
 
+def load_pypi(root: Path, paths: list[Path]) -> list[dict[str, str]]:
+    packages: list[dict[str, str]] = []
+    for path in paths:
+        source = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if path.suffix != ".toml":
+            packages += parse_requirements(text, source)
+            continue
+        data = _load_toml(path)
+        holds = scan_holds(text)
+        project = data.get("project")
+        project = project if isinstance(project, dict) else {}
+        groups: list[object] = [project.get("dependencies", [])]
+        for table in (project.get("optional-dependencies"), data.get("dependency-groups")):
+            if isinstance(table, dict):
+                groups += list(table.values())
+        for group in groups:
+            for entry in group if isinstance(group, list) else []:
+                if not isinstance(entry, str):
+                    continue  # `{include-group = ...}`
+                package = parse_requirement(entry, source)
+                if package:
+                    package["hold"] = holds.get(package["name"].lower(), "")
+                    packages.append(package)
+    return _merge(packages)
+
+
 def fetch_pypi_version(package_name: str, timeout: float = 10.0) -> str | None:
-    quoted_name = urllib.parse.quote(package_name, safe="")
+    quoted = urllib.parse.quote(package_name, safe="")
+    payload = _get_json(f"https://pypi.org/pypi/{quoted}/json", timeout=timeout)
+    info = payload.get("info") if isinstance(payload, dict) else None
+    version = info.get("version") if isinstance(info, dict) else None
+    return str(version) if version else None
+
+
+# ------------------------------------------------------------------------------- npm
+
+
+def load_npm(root: Path, paths: list[Path]) -> list[dict[str, str]]:
+    packages: list[dict[str, str]] = []
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise DependencyCheckError(f"cannot read {rel}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DependencyCheckError(f"{rel} must be a JSON object")
+        for section in ("dependencies", "devDependencies", "optionalDependencies"):
+            declarations = data.get(section, {})
+            if not isinstance(declarations, dict):
+                raise DependencyCheckError(f"{rel}: {section} must be an object")
+            for name, spec in declarations.items():
+                spec = str(spec)
+                if spec.startswith(LOCAL_SPECS):
+                    continue  # a sibling in this repository, not a registry dependency
+                floor = range_floor(spec, False)
+                packages.append(_package(name, floor, f"{name}@{spec}", rel, "npm"))
+    return _merge(packages)
+
+
+def fetch_npm_version(package_name: str, timeout: float = 10.0) -> str | None:
+    quoted = urllib.parse.quote(package_name, safe="@")
+    payload = _get_json(f"https://registry.npmjs.org/{quoted}/latest", timeout=timeout)
+    version = payload.get("version") if isinstance(payload, dict) else None
+    return str(version) if version else None
+
+
+# ----------------------------------------------------------------------------- cargo
+
+
+def load_cargo(root: Path, paths: list[Path]) -> list[dict[str, str]]:
+    packages: list[dict[str, str]] = []
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        holds = scan_holds(text)
+        data = _load_toml(path)
+        workspace = data.get("workspace")
+        tables: list[object] = [
+            workspace.get("dependencies") if isinstance(workspace, dict) else None,
+            data.get("dependencies"),
+            data.get("dev-dependencies"),
+            data.get("build-dependencies"),
+        ]
+        targets = data.get("target")
+        if isinstance(targets, dict):
+            for target in targets.values():
+                if isinstance(target, dict):
+                    tables += [
+                        target.get("dependencies"),
+                        target.get("dev-dependencies"),
+                        target.get("build-dependencies"),
+                    ]
+        for table in tables:
+            if not isinstance(table, dict):
+                continue
+            for name, spec in table.items():
+                if isinstance(spec, dict):
+                    if "path" in spec or ("git" in spec and "version" not in spec):
+                        continue
+                    version = spec.get("version")
+                    package_name = str(spec.get("package", name))
+                else:
+                    version, package_name = spec, name
+                if not isinstance(version, str):
+                    continue
+                packages.append(
+                    _package(
+                        package_name,
+                        range_floor(version, True),
+                        f"{package_name} = {version}",
+                        rel,
+                        "cargo",
+                        holds.get(str(name).lower(), ""),
+                    )
+                )
+    return _merge(packages)
+
+
+def fetch_crate_version(crate_name: str, timeout: float = 10.0) -> str | None:
+    global _last_crates_request
+    wait = _CRATES_MIN_INTERVAL - (time.monotonic() - _last_crates_request)
+    if wait > 0:
+        time.sleep(wait)
+    _last_crates_request = time.monotonic()
+    quoted = urllib.parse.quote(crate_name, safe="")
+    payload = _get_json(f"https://crates.io/api/v1/crates/{quoted}", timeout=timeout)
+    crate = payload.get("crate") if isinstance(payload, dict) else None
+    if not isinstance(crate, dict):
+        return None
+    version = crate.get("max_stable_version") or crate.get("max_version")
+    return str(version) if version else None
+
+
+# ------------------------------------------------------------------------------- go
+
+
+def load_go(root: Path, paths: list[Path]) -> list[dict[str, str]]:
+    packages: list[dict[str, str]] = []
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        holds = scan_holds(text)
+        in_block = False
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("require ("):
+                in_block = True
+                continue
+            if in_block and stripped.startswith(")"):
+                in_block = False
+                continue
+            if in_block:
+                entry = stripped
+            elif stripped.startswith("require "):
+                entry = stripped[len("require ") :].strip()
+            else:
+                continue
+            if "// indirect" in entry:
+                continue
+            match = re.match(r"^([^\s()]+)\s+(v[0-9][^\s]*)", entry)
+            if not match:
+                continue
+            module, version = match.groups()
+            floor = "" if _PSEUDO_VERSION_RE.search(version) else version
+            key = release_key(floor) if floor else None
+            minimum = ".".join(str(part) for part in key[:2]) if key else ""
+            hold = holds.get(module.lower(), "")
+            packages.append(_package(module, minimum, f"{module} {version}", rel, "go", hold))
+    return _merge(packages)
+
+
+def _go_escape(module: str) -> str:
+    """The module proxy protocol writes each upper-case letter as `!` + lower-case."""
+    return re.sub(r"[A-Z]", lambda m: "!" + m.group(0).lower(), module)
+
+
+def fetch_go_version(module: str, timeout: float = 10.0) -> str | None:
+    quoted = urllib.parse.quote(_go_escape(module), safe="/")
+    payload = _get_json(f"https://proxy.golang.org/{quoted}/@latest", timeout=timeout)
+    version = payload.get("Version") if isinstance(payload, dict) else None
+    return str(version).lstrip("vV") if version else None
+
+
+# ------------------------------------------------------------------- GitHub Actions
+
+
+def parse_workflow_actions(text: str, source: str) -> list[dict[str, str]]:
+    """Every `uses: owner/repo@<ref> # vX.Y.Z` declaration in a workflow file."""
+    packages = []
+    for match in _USES_RE.finditer(text):
+        action, ref, comment = match.group(1), match.group(2), (match.group(3) or "").strip()
+        hold = comment[len(HOLD_MARKER) :].strip() if comment.startswith(HOLD_MARKER) else ""
+        # A pinned SHA carries its declared version in the trailing comment (`# v7.0.1`);
+        # a floating tag (`@v6`) carries it in the ref itself.
+        # An uncommented SHA carries no version at all: its leading hex digits (`34e1148...`)
+        # are not one, and reading them as a floor makes `actions/checkout` look current.
+        # A comment that is prose (`@v6 # matches the runner image`) is not a version either,
+        # so a floating tag keeps its own.
+        if _RELEASE_RE.match(comment.lstrip("vV")):
+            version_source = comment
+        else:
+            version_source = "" if _FULL_SHA_RE.match(ref) else ref
+        version_match = _RELEASE_RE.match(version_source.lstrip("vV")) if not hold else None
+        minimum = version_match.group(0) if version_match else ""
+        packages.append(
+            _package(
+                action, minimum, f"{action}@{comment or ref[:12]}", source, "github-action", hold
+            )
+        )
+    return packages
+
+
+def load_workflow_actions(root: Path = REPO_ROOT) -> list[dict[str, str]]:
+    workflows_dir = root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        raise DependencyCheckError("missing .github/workflows directory")
+    packages: list[dict[str, str]] = []
+    for path in sorted([*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")]):
+        packages += parse_workflow_actions(path.read_text(encoding="utf-8"), path.name)
+    return _merge(packages)
+
+
+def action_repository(action_name: str) -> str:
+    """The `owner/repo` that publishes an action, dropping any sub-path."""
+    owner, _, rest = action_name.partition("/")
+    return f"{owner}/{rest.split('/', 1)[0]}" if rest else action_name
+
+
+def fetch_github_release(action_name: str, timeout: float = 10.0) -> str | None:
+    """The latest release tag for an action, or None when it cannot be read.
+
+    The token matters: anonymous api.github.com allows 60 requests an hour per address,
+    shared by hosted runners, and past it every lookup returns 403 -- which reads as
+    "latest unknown" on every row at once. `GITHUB_TOKEN` or `GH_TOKEN` is sent when set.
+    """
+    quoted = urllib.parse.quote(action_repository(action_name), safe="/")
+    headers = {"Accept": "application/vnd.github+json"}
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    payload = _get_json(f"https://api.github.com/repos/{quoted}/releases/latest", headers, timeout)
+    tag = str(payload.get("tag_name") or "") if isinstance(payload, dict) else ""
+    if release_key(tag) is not None:
+        return tag.lstrip("vV")
+    # `github/codeql-action` tags its latest *release* `codeql-bundle-v2.27.0` (the bundle),
+    # while the action moves on `v4.x.y` tags; comparing against the bundle tag reads as a
+    # false green. Fall back to the highest version tag.
+    tags = _get_json(f"https://api.github.com/repos/{quoted}/tags?per_page=100", headers, timeout)
+    if not isinstance(tags, list):
+        return None
+    best: tuple[tuple[int, ...], str] | None = None
+    for entry in tags:
+        name = str(entry.get("name") or "") if isinstance(entry, dict) else ""
+        key = release_key(name)
+        if key is None or not name.lstrip("vV")[:1].isdigit():
+            continue
+        if best is None or key > best[0]:
+            best = (key, name.lstrip("vV"))
+    return best[1] if best else None
+
+
+def _get_json(
+    url: str, headers: dict[str, str] | None = None, timeout: float = 10.0
+) -> dict[str, object] | list[object] | None:
     request = urllib.request.Request(
-        f"https://pypi.org/pypi/{quoted_name}/json",
-        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        url,
+        headers={"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
+        # HTTPException covers IncompleteRead / BadStatusLine, which are not OSErrors.
         return None
-    version = payload.get("info", {}).get("version")
-    return str(version) if version else None
+    return payload if isinstance(payload, dict | list) else None
 
 
-def collect_status(packages: list[dict[str, str]]) -> list[dict[str, object]]:
+# ------------------------------------------------------------------- deferrals, rows
+
+
+def load_deferrals(path: Path = DEFERRALS_PATH) -> dict[str, tuple[str, str]]:
+    """Read reviewed-but-not-now decisions: package -> (reviewed release, reason).
+
+    A deferral says "we looked, and not this month", which must not outlive the release
+    it was made against. `deferredLatest` is what makes it expire by itself; an entry
+    without it (or without a reason) is ignored.
+    """
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8")).get("deferrals", {})
+    except (OSError, ValueError):
+        return {}
+    deferrals: dict[str, tuple[str, str]] = {}
+    for name, entry in (entries or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        latest = str(entry.get("deferredLatest", "")).strip()
+        reason = str(entry.get("reason", "")).strip()
+        # A release that cannot be parsed could never be passed: it would defer forever.
+        if latest and reason and release_key(latest) is not None:
+            deferrals[name.lower()] = (latest, reason)
+    return deferrals
+
+
+def collect_status(
+    packages: list[dict[str, str]],
+    fetch: Callable[[str], str | None],
+    deferrals: dict[str, tuple[str, str]] | None = None,
+) -> list[dict[str, object]]:
+    deferrals = deferrals if deferrals is not None else load_deferrals()
     rows: list[dict[str, object]] = []
     for package in packages:
         minimum = package["minimum"]
-        latest = fetch_pypi_version(package["name"])
+        if not minimum:
+            # Nothing to compare: not a failure, and not worth a registry request.
+            rows.append(
+                {
+                    **package,
+                    "latest": "-",
+                    "outdated": False,
+                    "check_failed": False,
+                    "no_floor": True,
+                    "deferred_reason": "",
+                }
+            )
+            continue
+        latest = fetch(package["name"])
+        if latest is not None and release_key(latest) is None:
+            latest = None
+        reviewed, reason = deferrals.get(package["name"].lower(), ("", ""))
+        deferred = bool(reviewed and latest and not has_passed_release(latest, reviewed))
         rows.append(
             {
                 **package,
                 "latest": latest or "unknown",
-                "outdated": bool(minimum and latest and is_newer_version(latest, minimum)),
-                "check_failed": not minimum or latest is None,
+                "outdated": bool(latest and is_newer_version(latest, minimum)),
+                "check_failed": latest is None,
+                "no_floor": False,
+                "deferred_reason": reason if deferred else "",
             }
         )
     return rows
 
 
-def render_markdown(rows: list[dict[str, object]], error: str | None = None) -> str:
-    lines = ["# Dependency freshness report", ""]
-    if error:
-        lines.extend(["## Check failed", "", f"```text\n{error}\n```", ""])
-        return "\n".join(lines)
+def needs_review(row: dict[str, object]) -> bool:
+    """An aged floor still counts unless a hold or a live deferral covers it."""
+    return bool(row["outdated"]) and not row.get("hold") and not row.get("deferred_reason")
 
-    lines.extend(
-        [
-            "| Package | Declared in | Requirement | PyPI latest | Status |",
-            "| --- | --- | --- | --- | --- |",
-        ]
-    )
+
+def _render_table(rows: list[dict[str, object]], empty_note: str) -> list[str]:
+    lines = [
+        "| Package | Declared in | Requirement | Latest | Status |",
+        "| --- | --- | --- | --- | --- |",
+    ]
     for row in rows:
         if row["check_failed"]:
             status = "CHECK FAILED"
+        elif row.get("no_floor"):
+            status = "NO FLOOR (not compared)"
         elif row.get("hold") and row["outdated"]:
             status = f"HELD: {row['hold']}"
+        elif row.get("deferred_reason") and row["outdated"]:
+            status = f"DEFERRED at {row['latest']}: {row['deferred_reason']}"
         elif row["outdated"]:
             status = "REVIEW UPDATE"
         else:
@@ -147,68 +633,133 @@ def render_markdown(rows: list[dict[str, object]], error: str | None = None) -> 
             f"`{row['latest']}` | {status} |"
         )
     if not rows:
-        lines.append("| - | - | - | - | CHECK FAILED |")
+        lines.append(f"| - | - | - | - | {empty_note} |")
+    return lines
+
+
+SECTION_TITLES = {
+    "pypi": "Python packages (PyPI)",
+    "npm": "npm packages (registry.npmjs.org)",
+    "cargo": "Rust crates (crates.io)",
+    "go": "Go modules (proxy.golang.org)",
+    "github-action": "GitHub Actions (pinned in .github/workflows/)",
+}
+
+
+def render_markdown(sections: dict[str, list[dict[str, object]]], error: str | None = None) -> str:
+    lines = ["# Dependency freshness report", ""]
+    if error:
+        lines.extend(["## Check failed", "", f"```text\n{error}\n```", ""])
+        return "\n".join(lines)
+    for kind, rows in sections.items():
+        lines.extend([f"## {SECTION_TITLES[kind]}", ""])
+        lines.extend(_render_table(rows, "none declared"))
+        lines.append("")
     lines.extend(
         [
+            "Declared floors are compared with the current release at the precision each",
+            "declaration states. The installed environment is not inspected and no file is",
+            "edited by this check.",
             "",
-            "Declared ranges are compared against PyPI. Overlay pip packages only;",
-            "npm lockfile freshness is Dependabot's job.",
+            "## Review policy",
+            "",
+            "1. Read the release notes, then run the repository gate before raising anything.",
+            "2. Repin a GitHub Action by its new commit SHA with a `# vX.Y.Z` comment; do not",
+            "   switch a pinned SHA back to a floating tag.",
+            "3. Raising a floor only to silence this report is not an exit: a declaration is a",
+            "   compatibility promise. When the floor really must stay, record why:",
+            "   `# freshness-hold: <why>` on the declaring line for a standing policy, or an",
+            "   entry in `.github/dependency-deferrals.json` with `deferredLatest` for",
+            '   "reviewed, not now" (it expires once the registry passes that release).',
             "",
         ]
     )
     return "\n".join(lines)
 
 
-def write_github_output(rows: list[dict[str, object]], report_path: Path) -> None:
+def write_github_output(sections: dict[str, list[dict[str, object]]], report_path: Path) -> None:
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         return
-    outdated = any(bool(row["outdated"]) and not row.get("hold") for row in rows)
+    rows = [row for section in sections.values() for row in section]
+    outdated = any(needs_review(row) for row in rows)
     check_failed = not rows or any(bool(row["check_failed"]) for row in rows)
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(f"outdated={'true' if outdated else 'false'}\n")
         output.write(f"check_failed={'true' if check_failed else 'false'}\n")
-        output.write(
-            f"needs_attention={'true' if outdated or check_failed else 'false'}\n"
-        )
+        output.write(f"needs_attention={'true' if outdated or check_failed else 'false'}\n")
         output.write(f"report_path={report_path.as_posix()}\n")
 
 
-def main() -> int:
+Loader = Callable[[Path, list[Path]], list[dict[str, str]]]
+Fetcher = Callable[[str], str | None]
+
+
+def collect_sections(root: Path = REPO_ROOT) -> dict[str, list[dict[str, object]]]:
+    root = root.resolve()
+    manifests, actions = load_config(root)
+    deferrals = load_deferrals(root / ".github" / "dependency-deferrals.json")
+    loaders: dict[str, tuple[Loader, Fetcher]] = {
+        "pypi": (load_pypi, fetch_pypi_version),
+        "npm": (load_npm, fetch_npm_version),
+        "cargo": (load_cargo, fetch_crate_version),
+        "go": (load_go, fetch_go_version),
+    }
+    sections: dict[str, list[dict[str, object]]] = {}
+    for kind, paths in manifests.items():
+        load, fetch = loaders[kind]
+        sections[kind] = collect_status(load(root, paths), fetch, deferrals)
+    if actions:
+        sections["github-action"] = collect_status(
+            load_workflow_actions(root), fetch_github_release, deferrals
+        )
+    return sections
+
+
+def _tolerate_unencodable_output() -> None:
+    """The report file is UTF-8; the console may not be (cp1252/cp950 on Windows).
+
+    An ``UnicodeEncodeError`` from ``print`` after the file is written exits 1, which
+    reads as "review needed". Degrade the console copy to ``?`` instead.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+
+
+def main(argv: list[str] | None = None) -> int:
+    _tolerate_unencodable_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default="dependency-freshness-report.md")
+    parser.add_argument("--repo-dir", type=Path, default=REPO_ROOT)
     parser.add_argument(
-        "--github-output",
-        action="store_true",
-        help="Write status fields to GITHUB_OUTPUT",
+        "--github-output", action="store_true", help="Write status fields to GITHUB_OUTPUT"
     )
     parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Return non-zero when a declared range has aged.",
+        "--strict", action="store_true", help="Return non-zero when a declared floor has aged."
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    rows: list[dict[str, object]] = []
+    sections: dict[str, list[dict[str, object]]] = {}
     error: str | None = None
     try:
-        rows = collect_status(load_direct_dependencies())
-    except DependencyCheckError as exc:
+        sections = collect_sections(args.repo_dir)
+    except (DependencyCheckError, OSError, UnicodeError) as exc:
         error = str(exc)
+    rows = [row for section in sections.values() for row in section]
+    if not rows and error is None:
+        error = "no dependency declarations were found in the configured files"
 
-    report = render_markdown(rows, error)
+    report = render_markdown(sections, error)
     output_path = Path(args.output)
     output_path.write_text(report, encoding="utf-8")
     print(report)
 
     if args.github_output:
-        write_github_output(rows, output_path)
-    if error:
+        write_github_output(sections, output_path)
+    if error is not None or any(bool(row["check_failed"]) for row in rows):
         return 2
-    if args.strict and any(
-        (bool(row["outdated"]) and not row.get("hold")) or bool(row["check_failed"])
-        for row in rows
-    ):
+    if args.strict and any(needs_review(row) for row in rows):
         return 1
     return 0
 
