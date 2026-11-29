@@ -547,3 +547,7 @@ If the curve bends up, that's the signal we look for. ★ this repo to push it.
 Apache-2.0 © 2026 HTML Anything contributors. See [`LICENSE`](LICENSE).
 
 Bundled work retains its original license and authorship attribution — see the per-skill `LICENSE` / `README.md` inside each `next/src/lib/templates/skills/<skill>/` folder for what it inherits from upstream.
+
+---
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/SanHsien)
