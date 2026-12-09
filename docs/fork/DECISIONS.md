@@ -326,3 +326,7 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 - 加上 PowerShell 後：Write、Bash、PowerShell 都不可用，改派 Agent 子 agent 也沒有寫檔工具，目錄內沒有產生檔案。
 
 **已知極限**：只擋內建寫檔與 shell 工具；使用者自己設定的 MCP 工具不在清單內。`fallbackBins` 的 `openclaude` 共用同一組 argv，本次沒有實測它是否接受這個旗標。**重審條件**：上游修這個問題時改採上游版本；`openclaude` 回報不認得旗標時改成只對 `claude` 本體加。適合回貢上游（安全問題），需維護者在當次對話同意。
+
+## 2026-12-09：Dependabot ws 告警
+
+`pnpm-workspace.yaml`（上游擁有的檔）的 `ws` override 由 `^8.21.0` 提到 `^8.23.0`，鎖檔 8.21.3 → 8.23.1（高；經 happy-dom，只在測試環境）。上游同步時這一行會衝突，以本條為準。驗證：`pnpm install --frozen-lockfile`、`tools\dev_check.ps1` 通過；`next` 的 vitest 243/244，`detect.test.ts`（掃本機 CLI）整套並行時逾時 5 秒、單獨重跑通過。cross-spawn 三＋三筆已有 Dependabot PR #15，不重做。
