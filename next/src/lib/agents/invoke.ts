@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import crossSpawn from "cross-spawn";
 import { resolveOnPath, resolveOpenclawAgentId, AGENTS } from "./detect";
@@ -98,17 +98,35 @@ const STDERR_REDACTION_LOOKAHEAD = 256;
 export function killProcessTree(child: Pick<ChildProcessWithoutNullStreams, "pid" | "kill" | "exitCode" | "signalCode">): void {
   // A finished child's PID may already belong to another process; /F /T would hit that tree.
   if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform !== "win32" || typeof child.pid !== "number") {
+    try { child.kill("SIGTERM"); } catch {}
+    return;
+  }
+  const fallback = () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try { child.kill(); } catch {}
+  };
   try {
-    if (process.platform === "win32" && typeof child.pid === "number") {
-      spawnSync("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
-        stdio: "ignore",
-        windowsHide: true,
-        timeout: 5000,
-      });
-    } else {
-      child.kill("SIGTERM");
-    }
-  } catch {}
+    const killer = spawn("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    let settled = false;
+    const finish = (failed: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (failed) fallback();
+    };
+    // Bound cleanup even if taskkill never emits an exit/error event.
+    const timer = setTimeout(() => {
+      finish(true);
+      try { killer.kill(); } catch {}
+    }, 5000);
+    timer.unref?.();
+    killer.once("error", () => finish(true));
+    killer.once("exit", (code) => finish(code !== 0));
+  } catch { fallback(); }
 }
 
 export function invokeAgent(opts: InvokeOpts): ReadableStream<InvokeEvent> {

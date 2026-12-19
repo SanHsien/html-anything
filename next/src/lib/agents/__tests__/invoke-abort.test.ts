@@ -1,8 +1,115 @@
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { invokeAgent, killProcessTree } from "../invoke";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  // Vite may access Node builtins through either named or default exports.
+  const spawnMock = vi.fn(actual.spawn);
+  return { ...actual, spawn: spawnMock, default: { ...actual, spawn: spawnMock } };
+});
+
+const originalPlatform = process.platform;
+
+afterEach(() => {
+  Object.defineProperty(process, "platform", { value: originalPlatform });
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.mocked(spawn).mockReset();
+});
+
+describe("taskkill cleanup", () => {
+  const setup = () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.useFakeTimers();
+    const killer = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    vi.mocked(spawn).mockReturnValueOnce(killer as unknown as ReturnType<typeof spawn>);
+    const child = {
+      pid: 99999,
+      kill: vi.fn(),
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+    };
+    return { killer, child };
+  };
+
+  it("starts taskkill asynchronously and clears its deadline on success", () => {
+    const { killer, child } = setup();
+    killProcessTree(child);
+    expect(spawn).toHaveBeenCalledWith("taskkill", ["/T", "/F", "/PID", "99999"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    expect(child.kill).not.toHaveBeenCalled();
+    killer.emit("exit", 0);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(5000);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(killer.kill).not.toHaveBeenCalled();
+  });
+
+  it.each(["nonzero exit", "error", "signal exit"])("falls back once on %s", (failure) => {
+    const { killer, child } = setup();
+    killProcessTree(child);
+    if (failure === "error") killer.emit("error", new Error("taskkill unavailable"));
+    else killer.emit("exit", failure === "signal exit" ? null : 1);
+    // A later lifecycle event must not kill the agent twice.
+    killer.emit("exit", 1);
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("falls back and stops a hung taskkill after five seconds", () => {
+    const { killer, child } = setup();
+    killProcessTree(child);
+    vi.advanceTimersByTime(4999);
+    expect(child.kill).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(child.kill).toHaveBeenCalledExactlyOnceWith();
+    expect(killer.kill).toHaveBeenCalledOnce();
+    killer.emit("error", new Error("late error"));
+    killer.emit("exit", 1);
+    expect(child.kill).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not signal an agent that exited before taskkill failed", () => {
+    const { killer, child } = setup();
+    killProcessTree(child);
+    child.exitCode = 0;
+    killer.emit("exit", 1);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("falls back when spawn throws synchronously", () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.mocked(spawn).mockImplementationOnce(() => { throw new Error("spawn failed"); });
+    const kill = vi.fn();
+    killProcessTree({ pid: 99999, kill, exitCode: null, signalCode: null });
+    expect(kill).toHaveBeenCalledExactlyOnceWith();
+  });
+
+  it("keeps SIGTERM on non-Windows platforms", () => {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const kill = vi.fn();
+    killProcessTree({ pid: 99999, kill, exitCode: null, signalCode: null });
+    expect(kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("falls back without spawning taskkill when the PID is missing", () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const kill = vi.fn();
+    killProcessTree({ pid: undefined, kill, exitCode: null, signalCode: null });
+    expect(kill).toHaveBeenCalledExactlyOnceWith("SIGTERM");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+});
 
 describe("process tree termination on abort", () => {
   it.runIf(process.platform === "win32")(
@@ -57,9 +164,7 @@ describe("process tree termination on abort", () => {
           const r = await reader.read();
           if (r.done) break;
         }
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-
-        expect(isAlive(grandPid)).toBe(false);
+        await expect.poll(() => isAlive(grandPid), { timeout: 10000 }).toBe(false);
       } finally {
         controller.abort();
         if (Number.isInteger(grandPid) && isAlive(grandPid)) {
