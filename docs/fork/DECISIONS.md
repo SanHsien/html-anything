@@ -330,3 +330,11 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 ## 2026-12-09：Dependabot ws 告警
 
 `pnpm-workspace.yaml`（上游擁有的檔）的 `ws` override 由 `^8.21.0` 提到 `^8.23.0`，鎖檔 8.21.3 → 8.23.1（高；經 happy-dom，只在測試環境）。上游同步時這一行會衝突，以本條為準。驗證：`pnpm install --frozen-lockfile`、`tools\dev_check.ps1` 通過；`next` 的 vitest 243/244，`detect.test.ts`（掃本機 CLI）整套並行時逾時 5 秒、單獨重跑通過。cross-spawn 三＋三筆已有 Dependabot PR #15，不重做。
+
+## 2026-12-25：parse5 告警修補、domutils 延後
+
+`pnpm-workspace.yaml` 的覆寫把 `parse5` 提到 8.1.1（GHSA-wp8c-jm64-5g84，經 `juice` → `cheerio`）。
+
+驗證：型別檢查通過；完整測試 253 項中 252 項通過，另 1 項是偵測本機 AI 工具時超過 5 秒，放寬時間單獨重跑 37 項全過，與本次無關。
+
+**延後**：`cheerio` 帶進來的 `domutils` 3.2.2（GHSA-67qx-9g9r-35qr、GHSA-42h4-gpjh-8xhf 等）。`cheerio-select` 2.1.0 與 `css-select` 5 要用 `domutils` 3 才有的函式，在另一個 repo（AIHOT）實測強制換成 4.1.2 後，每次查詢都會拋出 `adapter.isTag is not a function`。`getFeed()` 沒有用到；另一項是大量巢狀節點時查詢變慢，處理的是使用者自己的 HTML，不會外洩資料。`cheerio` 或 `cheerio-select` 支援 4.1 以上時再升。

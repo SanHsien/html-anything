@@ -23,3 +23,4 @@ overrides:
   esbuild: '^0.28.1'                      # via tsx
   baseline-browser-mapping: '^2.11.0'     # via next
   source-map-js: '^1.2.2'                # transitive DoS advisory floor
+  parse5@<8.1.1: '>=8.1.1 <9'            # via juice > cheerio (GHSA-wp8c-jm64-5g84)
