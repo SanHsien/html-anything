@@ -359,3 +359,7 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 | PR #165（README 進度表） | 不採用 | 上游關閉未合併，內容是上游自己的進度 |
 
 感謝兩位作者。
+
+## 2026-12-26：測試只在 Windows 跑
+
+本 repo 只維護 Windows（維護者 2026-12-22 的決定）。`fork-maintenance.yml` 拿掉 Ubuntu；Windows 的 `tools/dev_check.ps1` 已涵蓋同樣的步驟。產品的 `Public checks` 是必過檢查，仍在 Linux 跑，之後另外處理。
