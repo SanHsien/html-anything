@@ -5,7 +5,8 @@
 
 ## 為什麼維護 fork
 
-- 保留上游持續更新的 agentic HTML 編輯器、81 套 skill 模板、本地 CLI 偵測與一鍵匯出。
+- 上游在 2026-11-11 改成另一個產品 OpenMotion（repo 改名 `nexu-io/openmotion`），本 fork 是 HTML Anything 的延續維護線。
+- 保留 agentic HTML 編輯器、81 套 skill 模板、本地 CLI 偵測與一鍵匯出。
 - 採 Windows-first 維護：Windows 11 + PowerShell 是主要開發、除錯與完整 overlay 驗收環境。
 - 繁中維護規則放 `FORK.md`；根目錄 `README.md` 必須保持上游英文產品說明（產品契約與 `scripts/guard.ts` 不掃 README，但仍是公開入口）。
 - 建立可重現的 Windows fork gate、fork CI，以及逐筆審查的上游追蹤。
@@ -67,7 +68,7 @@ pnpm -F @html-anything/next dev
 
 完整產品 CI 還包含 e2e typecheck、`next` build 與 Playwright。本機沒跑過的項目不要宣稱已通過。
 
-只想使用產品、不開發時，請走上游官方來源（見 [`README.md`](README.md)）。不要把 `tools/`、`docs/fork/`、`.github/workflows/fork-maintenance.yml` 當成產品裝包。
+上游官方來源現在是 OpenMotion，要用 HTML Anything 請用本 fork。不要把 `tools/`、`docs/fork/`、`.github/workflows/fork-maintenance.yml` 當成產品裝包。
 
 ## 審查紀錄
 

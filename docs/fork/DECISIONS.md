@@ -338,3 +338,24 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 驗證：型別檢查通過；完整測試 253 項中 252 項通過，另 1 項是偵測本機 AI 工具時超過 5 秒，放寬時間單獨重跑 37 項全過，與本次無關。
 
 **延後**：`cheerio` 帶進來的 `domutils` 3.2.2（GHSA-67qx-9g9r-35qr、GHSA-42h4-gpjh-8xhf 等）。`cheerio-select` 2.1.0 與 `css-select` 5 要用 `domutils` 3 才有的函式，在另一個 repo（AIHOT）實測強制換成 4.1.2 後，每次查詢都會拋出 `adapter.isTag is not a function`。`getFeed()` 沒有用到；另一項是大量巢狀節點時查詢變慢，處理的是使用者自己的 HTML，不會外洩資料。`cheerio` 或 `cheerio-select` 支援 4.1 以上時再升。
+
+## 2026-12-25：上游改成另一個產品（OpenMotion），本 fork 不跟進
+
+- 上游在 2026-11-11（`f147aaf30`，PR #265）把 `main` 整個換成 OpenMotion 影片編輯器，repo 也改名為 `nexu-io/openmotion`。html-anything 的 379 個檔只剩 10 個同名檔，`next/`、`cli/`、`e2e/` 都已移除。
+- 本 fork 繼續維護 html-anything，`975fb3b..ce1962a7f` 共 946 筆 commit 整批不採用。這是依「產品已被取代」判定，沒有逐筆讀 diff。
+- PR 水位推到 #1468、issue 水位推到 #1457，也是同一個理由整批略過，沒有逐筆審查。
+- html-anything 之後不會再有上游修正，相依更新與安全修補都由本 fork 自己負責。
+- 每週的 `Upstream check` 改成只列報告，上游有新 commit 不再變紅；檢查本身壞掉仍會失敗。
+- 什麼時候重看：上游恢復 html-anything 的開發，或變更授權。
+
+原本等上游合併的項目不會再到，改為現在裁決：
+
+| 項目 | 結論 | 理由 |
+| --- | --- | --- |
+| PR #153（copilot／qwen／bob 重複內容只送一次） | 採用 | 同一份 HTML 會被接上兩、三次。原樣套用，含 4 個測試，作者 Aniruddha Adak |
+| PR #159（`use-convert` 批次處理串流事件） | 採用 | 修正大量事件造成的重複繪製與記憶體耗盡（issue #158）；另外串流中斷會標成錯誤，不再當成完成。原樣套用，含 15 個測試，作者 ChHsiching |
+| PR #162（MiniMax 模型清單） | 不採用 | 測試模擬 `node:child_process`，與本 fork 的 `cross-spawn` 不合，模型名稱也無法在本機驗證 |
+| PR #163（Hermes adapter） | 不採用 | 上游關閉未合併；`invoke.ts` 的修正本 fork 已有，其餘是新功能，目前沒有需求 |
+| PR #165（README 進度表） | 不採用 | 上游關閉未合併，內容是上游自己的進度 |
+
+感謝兩位作者。

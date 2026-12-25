@@ -47,14 +47,16 @@ jobs:
       - name: Check upstream
         id: upstream
         continue-on-error: true
-        run: python tools/check_upstream_updates.py --strict
+        # Report only: upstream main became a different product (OpenMotion) on
+        # 2026-11-11, so new commits there need no review. A broken check still fails.
+        run: python tools/check_upstream_updates.py
 
       - name: Publish report
         if: always()
         run: cat upstream-review-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Require review when upstream changed
+      - name: Fail when the check itself broke
         if: steps.upstream.outcome == 'failure'
         run: |
-          echo "::error::Upstream changed or the check failed. Review the workflow summary."
+          echo "::error::The upstream check failed to run. Review the workflow summary."
           exit 1

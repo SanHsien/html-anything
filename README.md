@@ -1,6 +1,6 @@
 # HTML Anything
 
-> **SanHsien 維護型 fork。** 產品說明以下文上游英文為準。繁中維護規則見 [`FORK.md`](FORK.md)；本輪審查見 [`REVIEW.md`](REVIEW.md)。`origin` 是 [`SanHsien/html-anything`](https://github.com/SanHsien/html-anything)，`upstream` 是 [`nexu-io/html-anything`](https://github.com/nexu-io/html-anything)。
+> **SanHsien 維護型 fork。** 產品說明以下文上游英文為準。繁中維護規則見 [`FORK.md`](FORK.md)；本輪審查見 [`REVIEW.md`](REVIEW.md)。`origin` 是 [`SanHsien/html-anything`](https://github.com/SanHsien/html-anything)，`upstream` 是 [`nexu-io/html-anything`](https://github.com/nexu-io/html-anything)。上游在 2026-11-11 改成另一個產品 OpenMotion，不再開發 HTML Anything；本 fork 繼續維護原本的 HTML Anything。
 
 <p align="center"><sub>From the team behind <a href="https://github.com/nexu-io/open-design"><b>Open Design</b></a> — <b>40k★ · 200+ contributors</b>, production-grade and iterating faster. html-anything is the focused agent-era HTML editor; if it clicks for you, <a href="https://github.com/nexu-io/open-design">Open Design</a> is where the same team ships at scale.</sub></p>
 

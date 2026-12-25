@@ -96,3 +96,9 @@ README 衝突的解法：保留頂部 overlay，把上游新產品說明留在�
 - PR 38 筆：35 筆 base 是 `feature/motion`、`refactor/odsuite` 或其衍生分支（OpenMotion 開發線），`main` 沒有這些內容，不採用；#163（Hermes adapter）與 #165（README 同步）是 open 且 base 為 `main`，延後到合併後經 commit 軸抵達；#167 是把 `main` 根目錄換成 OpenMotion 的 draft，列為高風險監看。
 - issue 6 筆：#164（Windows GNU tar 解包失敗）在本 fork 重現並已修，其餘 5 筆屬 OpenMotion。
 - 詳見 [`DECISIONS.md`](DECISIONS.md) 2026-11-10 條目。上游此後若出現 `main` 的大量 commit，先讀該條目 #167 的重看條件。
+
+## 2026-12-25：上游已換成 OpenMotion，停止跟進
+
+- 上游 `main` 自 2026-11-11 起是另一個產品，repo 改名為 `nexu-io/openmotion`；946 筆 commit（至 `ce1962a`）整批不採用。
+- 水位：PR #1468、issue #1457（整批略過，未逐筆審查）。
+- 理由與重看條件見 [`DECISIONS.md`](DECISIONS.md) 2026-12-25 條目。

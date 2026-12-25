@@ -37,7 +37,7 @@ def test_baseline_file_is_valid_and_complete() -> None:
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", baseline["reviewed_date"])
 
 
-def test_workflow_is_scheduled_and_fails_on_unreviewed_commits() -> None:
+def test_workflow_is_scheduled_and_fails_when_the_check_breaks() -> None:
     workflow = (
         ROOT / ".github" / "workflows" / "upstream-check.yml"
     ).read_text(encoding="utf-8")
@@ -46,6 +46,9 @@ def test_workflow_is_scheduled_and_fails_on_unreviewed_commits() -> None:
     assert "cron:" in workflow
     assert "workflow_dispatch:" in workflow
     assert "tools/check_upstream_updates.py" in workflow
+    # Upstream main is a different product since 2026-11-11 (see DECISIONS.md),
+    # so its new commits are reported but must not turn the check red.
+    assert "--strict" not in workflow
     assert "fetch-depth: 0" in workflow
     assert "exit 1" in workflow
 
