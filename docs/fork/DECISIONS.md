@@ -373,3 +373,9 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 - 修補檔是 `patches/cheerio-select@2.1.0.patch`，版本覆寫在 `pnpm-workspace.yaml`。
 - 型別檢查與 272 項測試通過，`juice` 內嵌樣式的輸出正常。
 - 什麼時候移除：`cheerio` 發布相依 `domutils` 4.1 以上的版本時。
+
+## 2026-12-26：CI 只在 Windows 跑
+
+維護者只使用 Windows（2026-12-22 決定不維護 macOS 與 Linux）。`Public checks`（guard、型別、單元測試、build、E2E）改在 Windows 跑。同步上游時不要改回 Ubuntu。
+
+**重審條件**：要在 Linux 或 macOS 上實際使用時。
