@@ -363,3 +363,13 @@ open 的 13 筆：#163 `7947d4830bd626abc83f503404828386215975fd`、#165 `18aa8f
 ## 2026-12-26：測試只在 Windows 跑
 
 本 repo 只維護 Windows（維護者 2026-12-22 的決定）。`fork-maintenance.yml` 拿掉 Ubuntu；Windows 的 `tools/dev_check.ps1` 已涵蓋同樣的步驟。產品的 `Public checks` 是必過檢查，仍在 Linux 跑，之後另外處理。
+
+## 2026-12-26：`domutils`、`css-what` 警示修正（取代 2026-12-25 的延後）
+
+`cheerio` 1.2.0 帶進來的整組套件改用新版：`domutils` 4.1.2、`css-select` 7、`css-what` 8.1、`domhandler` 6、`dom-serializer` 3.2、`htmlparser2` 12、`boolbase` 2。先前只換 `domutils` 會壞，是因為 `cheerio-select` 2.1.0 還在呼叫舊版的函式；這次連它一起修。
+
+- 修補內容只有三處：改叫 `_compileUnsafe`、`isTag` 改從 `domhandler` 取、拿掉新版已沒有的 `filters`／`pseudos`／`aliases` 轉出。`cheerio-select`（BSD-2-Clause，Felix Böhm）主線的相依已升到同一組版本，只是還沒發布。
+- 實測：22 種查詢、改寫與輸出，ESM 與 CommonJS 兩種載入方式的結果都和舊版相同。
+- 修補檔是 `patches/cheerio-select@2.1.0.patch`，版本覆寫在 `pnpm-workspace.yaml`。
+- 型別檢查與 272 項測試通過，`juice` 內嵌樣式的輸出正常。
+- 什麼時候移除：`cheerio` 發布相依 `domutils` 4.1 以上的版本時。
