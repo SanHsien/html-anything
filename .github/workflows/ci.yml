@@ -14,7 +14,12 @@ jobs:
     name: Public checks
     # Fork: ubuntu-latest moved to 26.04; Playwright 1.60 refuses to install
     # chromium there (fork DECISIONS 2026-11-06). 24.04 is still supported.
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
 
     steps:
       - name: Checkout
